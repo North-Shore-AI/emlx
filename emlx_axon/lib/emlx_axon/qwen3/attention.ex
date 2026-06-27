@@ -40,6 +40,81 @@ defmodule EMLXAxon.Qwen3.Attention do
         k_norm,
         cfg
       ) do
+    {out, k_cache, v_cache, _trace} =
+      do_forward(
+        hidden,
+        k_cache,
+        v_cache,
+        current_len,
+        q_proj,
+        k_proj,
+        v_proj,
+        o_proj,
+        q_norm,
+        k_norm,
+        cfg,
+        []
+      )
+
+    {out, k_cache, v_cache}
+  end
+
+  @doc """
+  GQA forward with optional lazy trace tensors.
+
+  Supported captures:
+  - `:qkv` stores post-QK-norm, post-RoPE Q/K tensors plus V tensors
+  - `:z` stores per-head attention outputs before `o_proj`
+  - `:attention_scores` stores masked attention logits
+  - `:attention_pattern` stores softmax attention probabilities
+
+  Captured values remain backend tensors; this function does not transfer them
+  to the host.
+  """
+  def forward_trace(
+        hidden,
+        k_cache,
+        v_cache,
+        current_len,
+        q_proj,
+        k_proj,
+        v_proj,
+        o_proj,
+        q_norm,
+        k_norm,
+        cfg,
+        opts \\ []
+      ) do
+    do_forward(
+      hidden,
+      k_cache,
+      v_cache,
+      current_len,
+      q_proj,
+      k_proj,
+      v_proj,
+      o_proj,
+      q_norm,
+      k_norm,
+      cfg,
+      opts
+    )
+  end
+
+  defp do_forward(
+         hidden,
+         k_cache,
+         v_cache,
+         current_len,
+         q_proj,
+         k_proj,
+         v_proj,
+         o_proj,
+         q_norm,
+         k_norm,
+         cfg,
+         opts
+       ) do
     num_heads = cfg.num_attention_heads
     num_kv_heads = cfg.num_key_value_heads
     head_dim = cfg.head_dim
@@ -86,18 +161,95 @@ defmodule EMLXAxon.Qwen3.Attention do
         scale
       )
 
-    attn_out = EMLX.Backend.to_nx(attn_ref)
+    z = EMLX.Backend.to_nx(attn_ref)
     k_cache = EMLX.Backend.to_nx(k_cache_ref)
     v_cache = EMLX.Backend.to_nx(v_cache_ref)
 
     # Reshape: {B, N_q, T_q, D} → {B, T_q, N_q, D} → {B, T, hidden}
     attn_out =
-      attn_out
+      z
       |> Nx.transpose(axes: [0, 2, 1, 3])
       |> Nx.reshape({batch, seq_len, num_heads * head_dim})
 
     out = Nx.dot(attn_out, [2], o_proj, [1])
 
-    {out, k_cache, v_cache}
+    trace = attention_trace(opts, q, k, v, z, k_cache, current_len, seq_len, cfg)
+
+    {out, k_cache, v_cache, trace}
+  end
+
+  defp attention_trace(opts, q, k, v, z, k_cache, current_len, seq_len, cfg) do
+    captures = Keyword.get(opts, :capture, [])
+
+    %{}
+    |> maybe_put_trace(:q, capture?(captures, :qkv), q)
+    |> maybe_put_trace(:k, capture?(captures, :qkv), k)
+    |> maybe_put_trace(:v, capture?(captures, :qkv), v)
+    |> maybe_put_trace(:z, capture?(captures, :z), z)
+    |> maybe_put_attention_scores(captures, q, k_cache, current_len, seq_len, cfg)
+  end
+
+  defp maybe_put_attention_scores(trace, captures, q, k_cache, current_len, seq_len, cfg) do
+    if capture?(captures, :attention_scores) or capture?(captures, :attention_pattern) do
+      scores = attention_scores(q, k_cache, current_len, seq_len, cfg)
+
+      trace
+      |> maybe_put_trace(:attention_scores, capture?(captures, :attention_scores), scores)
+      |> maybe_put_trace(
+        :attention_pattern,
+        capture?(captures, :attention_pattern),
+        softmax_last_axis(scores)
+      )
+    else
+      trace
+    end
+  end
+
+  defp attention_scores(q, k_cache, current_len, seq_len, cfg) do
+    valid_len = current_len + seq_len
+    {batch, _num_kv_heads, _max_len, head_dim} = Nx.shape(k_cache)
+
+    keys =
+      k_cache
+      |> Nx.slice([0, 0, 0, 0], [batch, cfg.num_key_value_heads, valid_len, head_dim])
+      |> expand_kv_heads(cfg.num_attention_heads, cfg.num_key_value_heads)
+
+    scores =
+      q
+      |> Nx.new_axis(-2)
+      |> Nx.multiply(Nx.new_axis(keys, -3))
+      |> Nx.sum(axes: [-1])
+      |> Nx.multiply(1.0 / :math.sqrt(cfg.head_dim))
+
+    scores
+    |> apply_causal_mask(current_len, seq_len, valid_len)
+  end
+
+  defp expand_kv_heads(kv, num_heads, num_heads), do: kv
+
+  defp expand_kv_heads(kv, num_heads, num_kv_heads) do
+    repeats = div(num_heads, num_kv_heads)
+    indices = Enum.map(0..(num_heads - 1), &div(&1, repeats))
+    Nx.take(kv, Nx.tensor(indices, type: :s64), axis: 1)
+  end
+
+  defp apply_causal_mask(scores, current_len, seq_len, valid_len) do
+    query_positions = Nx.iota({1, 1, seq_len, 1}) |> Nx.add(current_len)
+    key_positions = Nx.iota({1, 1, 1, valid_len})
+    mask = key_positions |> Nx.less_equal(query_positions) |> Nx.broadcast(Nx.shape(scores))
+    Nx.select(mask, scores, -1.0e9)
+  end
+
+  defp softmax_last_axis(tensor) do
+    shifted = Nx.subtract(tensor, Nx.reduce_max(tensor, axes: [-1], keep_axes: true))
+    exp = Nx.exp(shifted)
+    Nx.divide(exp, Nx.sum(exp, axes: [-1], keep_axes: true))
+  end
+
+  defp maybe_put_trace(trace, _key, false, _value), do: trace
+  defp maybe_put_trace(trace, key, true, value), do: Map.put(trace, key, value)
+
+  defp capture?(captures, capture) do
+    :all in captures or capture in captures
   end
 end

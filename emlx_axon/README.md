@@ -55,3 +55,16 @@ For golden-token determinism, pin the model revision in HuggingFace by passing
 Tests that require a local checkpoint are excluded from the default `mix test` run
 and from CI — do not add a CI job that downloads the checkpoint, as the 8B model
 is ~5 GB and the tests require local Apple Silicon hardware.
+
+## Qwen3 trace mode
+
+`EMLXAxon.Qwen3.Model.forward_trace/5` runs the native cached Qwen3 forward path
+with opt-in lazy captures for residual streams, attention internals, MLP
+activations, norm telemetry, final logits, and KV cache metadata. With no
+captures or interventions it delegates to `forward/4`.
+
+`EMLXAxon.Qwen3.Generate.generate_trace/3` mirrors `generate/3` and records
+per-step generated token IDs, logits refs, and cache metadata without forcing
+full activation transfer to the host.
+
+See [Qwen3 Trace And Interventions](guides/qwen3_trace.md).

@@ -1,1 +1,1 @@
-ExUnit.start(exclude: [:bumblebee, :metal])
+ExUnit.start(exclude: [:bumblebee, :metal, :quantized_inference])

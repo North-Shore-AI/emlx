@@ -42,7 +42,7 @@ defmodule EMLXAxon.MixProject do
       main: "EMLXAxon",
       source_url: @source_url,
       source_url_pattern: "#{@source_url}/blob/v#{@version}/emlx_axon/%{path}#L%{line}",
-      extras: ["README.md"]
+      extras: ["README.md"] ++ Path.wildcard("guides/*.md")
     ]
   end
 
