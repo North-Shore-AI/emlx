@@ -150,6 +150,18 @@ defmodule EMLXAxon.Qwen3.Attention do
     # existing 4 MB Metal buffer is reused in-place — no new allocation needed.
     # The slice and SDPA are fused in the same lazy graph, so they land in one
     # Metal command buffer submission.
+    #
+    # Deliberately still the eager `EMLX.kv_cache_sdpa_update/7` NIF, not the
+    # traced `EMLX.Fast.kv_cache_sdpa_update/8` added upstream in
+    # elixir-nx/emlx#124: that traced op only pays off inside a *compiled*
+    # `:while`-based decode loop (it exists to avoid a host round-trip per
+    # iteration of such a loop), which this eager per-token loop is not, and
+    # upstream's own PR description says it was built as a spike after
+    # concluding donation can't survive `:while`-carry storage anyway — i.e.
+    # not expected to help throughput even in its target use case. Adopting
+    # it here would mean rewriting this decode loop around a compiled
+    # `Nx.Defn`/`:while` graph, a separate, larger, hardware-verifiable-only
+    # change, not a drop-in swap.
     {attn_ref, k_cache_ref, v_cache_ref} =
       EMLX.kv_cache_sdpa_update(
         EMLX.Backend.from_nx(q),
