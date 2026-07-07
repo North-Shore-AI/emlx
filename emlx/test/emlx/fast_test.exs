@@ -123,6 +123,32 @@ defmodule EMLX.FastTest do
 
       assert_all_close(out2, expected, atol: 1.0e-4, rtol: 1.0e-4)
     end
+
+    # https://github.com/elixir-nx/emlx/issues/121 — mlx::core::fast::rope's
+    # head_seq_transpose stride-detection guard doesn't trigger for a
+    # freshly-allocated, contiguous {B,T,H,D} tensor, so its row_contiguous
+    # fallback used to rotate head h at angle `position + h` instead of
+    # `position`, for every h > 0. Every head, computed jointly, must equal
+    # that same head computed alone (same position, no cross-head leakage).
+    test "T=1 decode, H>1: every head matches its single-head computation" do
+      dims = 8
+      half = div(dims, 2)
+      freqs = Nx.iota({half}, type: :f32) |> Nx.add(0.1) |> Nx.divide(20) |> gpu()
+
+      a = Nx.iota({1, 1, 3, dims}, type: :f32) |> Nx.divide(20) |> gpu()
+      pos = Nx.tensor([[6]], type: :s32) |> gpu()
+
+      joint = Fast.rope_with_freqs(a, pos, dims, false, 1.0, freqs) |> Nx.backend_transfer()
+
+      for head <- 0..2 do
+        a_head = a[[.., .., head..head, ..]]
+
+        alone =
+          Fast.rope_with_freqs(a_head, pos, dims, false, 1.0, freqs) |> Nx.backend_transfer()
+
+        assert_all_close(joint[[.., .., head..head, ..]], alone, atol: 1.0e-4, rtol: 1.0e-4)
+      end
+    end
   end
 
   describe "EMLX.Fast.rope_with_positions/6" do
@@ -150,6 +176,32 @@ defmodule EMLX.FastTest do
         Nx.add(Nx.multiply(a, cos_full), Nx.multiply(rotated, sin_full)) |> Nx.backend_transfer()
 
       assert_all_close(out, expected, atol: 1.0e-4, rtol: 1.0e-4)
+    end
+
+    # https://github.com/elixir-nx/emlx/issues/121 — low-base (< 1.0e5) T=1
+    # decode routes through fast_rope_ids (mlx::core::fast::rope's
+    # array-offset overload), which had the same multi-head bug as
+    # fast_rope_with_freqs (see the regression test in the describe block
+    # above). Every head, computed jointly, must equal that same head
+    # computed alone.
+    test "low-base decode (T=1), H>1: every head matches its single-head computation" do
+      dims = 8
+      base = 10_000.0
+
+      a = Nx.iota({1, 1, 3, dims}, type: :f32) |> Nx.divide(50) |> gpu()
+      pos = Nx.tensor([[7]], type: :s32) |> gpu()
+
+      joint = Fast.rope_with_positions(a, pos, dims, false, base, 1.0) |> Nx.backend_transfer()
+
+      for head <- 0..2 do
+        a_head = a[[.., .., head..head, ..]]
+
+        alone =
+          Fast.rope_with_positions(a_head, pos, dims, false, base, 1.0)
+          |> Nx.backend_transfer()
+
+        assert_all_close(joint[[.., .., head..head, ..]], alone, atol: 1.0e-4, rtol: 1.0e-4)
+      end
     end
   end
 
@@ -259,5 +311,395 @@ defmodule EMLX.FastTest do
       assert Nx.shape(out) == {1, 16, 1, 64}
       assert Nx.type(out) == {:f, 16}
     end
+
+    @tag :metal
+    test "left-padded prefill: padding query rows do not produce NaN (regression)" do
+      # Reproduces the "!!!!" degenerate-output bug found in bb+rewrite
+      # generation: for a left-padded prefill (T_q = T_kv, key_mask marks
+      # only a right-aligned suffix as valid), the padding query rows (whose
+      # own position is < the first valid key) have an EMPTY causal ∩
+      # key_mask intersection -- their additive mask row is all -inf, so
+      # softmax(-inf, ..., -inf) = NaN. Uncaught, this NaN then contaminates
+      # every subsequent decode step through the KV cache, producing garbage
+      # output for the entire generation (observed non-deterministically,
+      # correlated with T_kv hitting certain Metal SDPA tile-size boundaries).
+      # Shapes mirror Qwen3-0.6B: 16 query heads, 8 KV heads (GQA groups=2),
+      # head_dim=128 -- matches the real reproduction (constant/uniform
+      # values and/or non-GQA head counts did not reproduce the bug).
+      t_kv = 80
+      valid_len = 19
+      key = Nx.Random.key(42)
+
+      {q, key} = Nx.Random.normal(key, shape: {1, 16, t_kv, 128}, type: :bf16)
+      {k, key} = Nx.Random.normal(key, shape: {1, 8, t_kv, 128}, type: :bf16)
+      {v, _key} = Nx.Random.normal(key, shape: {1, 8, t_kv, 128}, type: :bf16)
+      q = gpu(q)
+      k = gpu(k)
+      v = gpu(v)
+      scale = 1.0 / :math.sqrt(128)
+
+      mask_row =
+        for i <- 0..(t_kv - 1) do
+          if i >= t_kv - valid_len, do: 1, else: 0
+        end
+
+      key_mask = Nx.tensor([mask_row]) |> gpu()
+
+      out = Fast.scaled_dot_product_attention_causal_key_masked(q, k, v, scale, key_mask)
+
+      refute out |> Nx.is_nan() |> Nx.any() |> Nx.to_number() == 1
+    end
+  end
+
+  describe "EMLX.kv_cache_sdpa_update/7" do
+    test "preserves BNHD value input and attention output contract" do
+      q = Nx.iota({1, 2, 3, 4}, type: :f32) |> Nx.divide(100) |> gpu()
+      new_k = Nx.iota({1, 1, 3, 4}, type: :f32) |> Nx.divide(200) |> gpu()
+      new_v = Nx.iota({1, 1, 3, 4}, type: :f32) |> Nx.divide(300) |> gpu()
+      k_cache = Nx.broadcast(0.0, {1, 1, 5, 4}) |> Nx.as_type(:f32) |> gpu()
+      v_cache = Nx.broadcast(0.0, {1, 1, 5, 4}) |> Nx.as_type(:f32) |> gpu()
+
+      {attn_ref, k_upd_ref, v_upd_ref} =
+        EMLX.kv_cache_sdpa_update(
+          EMLX.Backend.from_nx(q),
+          EMLX.Backend.from_nx(new_k),
+          EMLX.Backend.from_nx(new_v),
+          EMLX.Backend.from_nx(k_cache),
+          EMLX.Backend.from_nx(v_cache),
+          0,
+          1.0 / :math.sqrt(4)
+        )
+
+      attn = EMLX.Backend.to_nx(attn_ref)
+      k_upd = EMLX.Backend.to_nx(k_upd_ref)
+      v_upd = EMLX.Backend.to_nx(v_upd_ref)
+
+      assert Nx.shape(attn) == {1, 2, 3, 4}
+      assert Nx.shape(k_upd) == {1, 1, 5, 4}
+      assert Nx.shape(v_upd) == {1, 1, 5, 4}
+
+      assert_all_close(
+        Nx.slice_along_axis(k_upd, 0, 3, axis: 2) |> Nx.backend_transfer(),
+        Nx.backend_transfer(new_k),
+        atol: 1.0e-5
+      )
+
+      assert_all_close(
+        Nx.slice_along_axis(v_upd, 0, 3, axis: 2) |> Nx.backend_transfer(),
+        Nx.backend_transfer(new_v),
+        atol: 1.0e-5
+      )
+    end
+  end
+
+  describe "EMLX.Fast.kv_cache_sdpa_update/8 (eager)" do
+    test "writes new_k/new_v at offset and matches put_slice+causal_key_masked reference" do
+      # Bumblebee-native layout: {B, T, N, D} (heads NOT transposed).
+      q = Nx.iota({1, 1, 2, 4}, type: :f32) |> Nx.divide(100) |> gpu()
+      new_k = Nx.iota({1, 1, 1, 4}, type: :f32) |> Nx.divide(200) |> gpu()
+      new_v = Nx.iota({1, 1, 1, 4}, type: :f32) |> Nx.divide(300) |> gpu()
+      k_cache = Nx.iota({1, 5, 1, 4}, type: :f32) |> Nx.divide(50) |> gpu()
+      v_cache = Nx.iota({1, 5, 1, 4}, type: :f32) |> Nx.divide(60) |> gpu()
+      offset = Nx.tensor(2, type: :s32) |> gpu()
+      key_mask = Nx.tensor([[1, 1, 1, 0, 0]], type: :s32) |> gpu()
+      scale = 1.0 / :math.sqrt(4)
+
+      {attn, k_upd, v_upd} =
+        Fast.kv_cache_sdpa_update(q, new_k, new_v, k_cache, v_cache, offset, key_mask, scale)
+
+      # attn_out is head-transposed ({B, N, T, D}), matching the unfused
+      # metadata node's own output convention; k_upd/v_upd stay
+      # Bumblebee-native ({B, T, N, D}), matching the cache's own shape.
+      assert Nx.shape(attn) == {1, 2, 1, 4}
+      assert Nx.shape(k_upd) == {1, 5, 1, 4}
+      assert Nx.shape(v_upd) == {1, 5, 1, 4}
+
+      # Compute the unfused reference (reusing new_k/new_v/k_cache/v_cache)
+      # *before* any `Nx.backend_transfer/1` call below, since that deallocates
+      # its (single) argument's underlying EMLX resource -- see
+      # `EMLX.Backend.backend_transfer/3`.
+      k_ref = Nx.put_slice(k_cache, [0, 2, 0, 0], new_k)
+      v_ref = Nx.put_slice(v_cache, [0, 2, 0, 0], new_v)
+      q_t = Nx.transpose(q, axes: [0, 2, 1, 3])
+      k_ref_t = Nx.transpose(k_ref, axes: [0, 2, 1, 3])
+      v_ref_t = Nx.transpose(v_ref, axes: [0, 2, 1, 3])
+
+      attn_ref =
+        Fast.scaled_dot_product_attention_causal_key_masked(
+          q_t,
+          k_ref_t,
+          v_ref_t,
+          scale,
+          key_mask
+        )
+
+      assert_all_close(
+        Nx.slice_along_axis(k_upd, 2, 1, axis: 1) |> Nx.backend_transfer(),
+        Nx.backend_transfer(new_k),
+        atol: 1.0e-5
+      )
+
+      assert_all_close(
+        Nx.slice_along_axis(v_upd, 2, 1, axis: 1) |> Nx.backend_transfer(),
+        Nx.backend_transfer(new_v),
+        atol: 1.0e-5
+      )
+
+      assert_all_close(Nx.backend_transfer(attn), Nx.backend_transfer(attn_ref), atol: 1.0e-3)
+    end
+  end
+
+  describe "EMLX.causal_kv_attention/7" do
+    test "prefill updates compact GQA cache and returns attention output" do
+      {q_cpu, new_k_cpu, new_v_cpu, k_cache_cpu, v_cache_cpu, key_mask_cpu} =
+        Nx.with_default_backend(Nx.BinaryBackend, fn ->
+          {
+            Nx.iota({1, 3, 4, 8}, type: :f32) |> Nx.divide(100),
+            Nx.iota({1, 3, 2, 8}, type: :f32) |> Nx.divide(200),
+            Nx.iota({1, 3, 2, 8}, type: :f32) |> Nx.divide(300),
+            Nx.broadcast(0.0, {1, 5, 2, 8}) |> Nx.as_type(:f32),
+            Nx.broadcast(0.0, {1, 5, 2, 8}) |> Nx.as_type(:f32),
+            Nx.tensor([[1, 1, 1]], type: :u8)
+          }
+        end)
+
+      scale = 1.0 / :math.sqrt(8)
+
+      expected_attn =
+        causal_kv_attention_reference(
+          q_cpu,
+          new_k_cpu,
+          new_v_cpu,
+          k_cache_cpu,
+          v_cache_cpu,
+          0,
+          scale,
+          key_mask_cpu
+        )
+
+      q = gpu(q_cpu)
+      new_k = gpu(new_k_cpu)
+      new_v = gpu(new_v_cpu)
+      k_cache = gpu(k_cache_cpu)
+      v_cache = gpu(v_cache_cpu)
+      key_mask = gpu(key_mask_cpu)
+
+      {attn_ref, k_upd_ref, v_upd_ref} =
+        EMLX.causal_kv_attention(
+          EMLX.Backend.from_nx(q),
+          EMLX.Backend.from_nx(new_k),
+          EMLX.Backend.from_nx(new_v),
+          EMLX.Backend.from_nx(k_cache),
+          EMLX.Backend.from_nx(v_cache),
+          0,
+          scale: scale,
+          key_mask: EMLX.Backend.from_nx(key_mask)
+        )
+
+      attn = EMLX.Backend.to_nx(attn_ref)
+      k_upd = EMLX.Backend.to_nx(k_upd_ref)
+      v_upd = EMLX.Backend.to_nx(v_upd_ref)
+
+      assert Nx.shape(attn) == {1, 3, 4, 8}
+      assert Nx.shape(k_upd) == {1, 5, 2, 8}
+      assert Nx.shape(v_upd) == {1, 5, 2, 8}
+
+      assert_all_close(
+        Nx.backend_transfer(attn, Nx.BinaryBackend),
+        expected_attn,
+        atol: 1.0e-5,
+        rtol: 1.0e-5
+      )
+
+      assert_all_close(
+        Nx.slice_along_axis(k_upd, 0, 3, axis: 1) |> Nx.backend_transfer(),
+        Nx.backend_transfer(new_k),
+        atol: 1.0e-5
+      )
+
+      assert_all_close(
+        Nx.slice_along_axis(v_upd, 0, 3, axis: 1) |> Nx.backend_transfer(),
+        Nx.backend_transfer(new_v),
+        atol: 1.0e-5
+      )
+    end
+
+    test "decode appends one token after prefill and keeps output dtype" do
+      {q_prefill_cpu, k_prefill_cpu, v_prefill_cpu, k_cache_cpu, v_cache_cpu} =
+        Nx.with_default_backend(Nx.BinaryBackend, fn ->
+          {
+            Nx.iota({1, 3, 4, 8}, type: :f32) |> Nx.divide(100),
+            Nx.iota({1, 3, 2, 8}, type: :f32) |> Nx.divide(200),
+            Nx.iota({1, 3, 2, 8}, type: :f32) |> Nx.divide(300),
+            Nx.broadcast(0.0, {1, 5, 2, 8}) |> Nx.as_type(:f32),
+            Nx.broadcast(0.0, {1, 5, 2, 8}) |> Nx.as_type(:f32)
+          }
+        end)
+
+      scale = 1.0 / :math.sqrt(8)
+
+      q_prefill = gpu(q_prefill_cpu)
+      k_prefill = gpu(k_prefill_cpu)
+      v_prefill = gpu(v_prefill_cpu)
+      k_cache = gpu(k_cache_cpu)
+      v_cache = gpu(v_cache_cpu)
+
+      {_attn_ref, k_cache_ref, v_cache_ref} =
+        EMLX.causal_kv_attention(
+          EMLX.Backend.from_nx(q_prefill),
+          EMLX.Backend.from_nx(k_prefill),
+          EMLX.Backend.from_nx(v_prefill),
+          EMLX.Backend.from_nx(k_cache),
+          EMLX.Backend.from_nx(v_cache),
+          0,
+          scale: scale,
+          key_mask: EMLX.Backend.from_nx(Nx.tensor([[1, 1, 1]], type: :u8) |> gpu())
+        )
+
+      {q_decode_cpu, k_decode_cpu, v_decode_cpu, decode_key_mask_cpu} =
+        Nx.with_default_backend(Nx.BinaryBackend, fn ->
+          {
+            Nx.iota({1, 1, 4, 8}, type: :f32) |> Nx.add(100) |> Nx.divide(100),
+            Nx.iota({1, 1, 2, 8}, type: :f32) |> Nx.add(100) |> Nx.divide(200),
+            Nx.iota({1, 1, 2, 8}, type: :f32) |> Nx.add(100) |> Nx.divide(300),
+            Nx.tensor([[1, 1, 1, 1]], type: :u8)
+          }
+        end)
+
+      k_cache_after_prefill =
+        Nx.put_slice(k_cache_cpu, [0, 0, 0, 0], k_prefill_cpu)
+
+      v_cache_after_prefill =
+        Nx.put_slice(v_cache_cpu, [0, 0, 0, 0], v_prefill_cpu)
+
+      expected =
+        causal_kv_attention_reference(
+          q_decode_cpu,
+          k_decode_cpu,
+          v_decode_cpu,
+          k_cache_after_prefill,
+          v_cache_after_prefill,
+          3,
+          scale,
+          decode_key_mask_cpu
+        )
+
+      q_decode = gpu(q_decode_cpu)
+      k_decode = gpu(k_decode_cpu)
+      v_decode = gpu(v_decode_cpu)
+
+      {attn_ref, k_upd_ref, v_upd_ref} =
+        EMLX.causal_kv_attention(
+          EMLX.Backend.from_nx(q_decode),
+          EMLX.Backend.from_nx(k_decode),
+          EMLX.Backend.from_nx(v_decode),
+          k_cache_ref,
+          v_cache_ref,
+          3,
+          scale: scale,
+          key_mask: EMLX.Backend.from_nx(Nx.tensor([[1, 1, 1, 1]], type: :u8) |> gpu())
+        )
+
+      attn = EMLX.Backend.to_nx(attn_ref)
+      k_upd = EMLX.Backend.to_nx(k_upd_ref)
+      v_upd = EMLX.Backend.to_nx(v_upd_ref)
+
+      assert Nx.shape(attn) == {1, 1, 4, 8}
+      assert Nx.type(attn) == {:f, 32}
+
+      assert_all_close(Nx.backend_transfer(attn, Nx.BinaryBackend), expected,
+        atol: 1.0e-5,
+        rtol: 1.0e-5
+      )
+
+      assert_all_close(
+        Nx.slice_along_axis(k_upd, 3, 1, axis: 1) |> Nx.backend_transfer(),
+        Nx.backend_transfer(k_decode),
+        atol: 1.0e-5
+      )
+
+      assert_all_close(
+        Nx.slice_along_axis(v_upd, 3, 1, axis: 1) |> Nx.backend_transfer(),
+        Nx.backend_transfer(v_decode),
+        atol: 1.0e-5
+      )
+    end
+  end
+
+  defp causal_kv_attention_reference(q, new_k, new_v, k_cache, v_cache, offset, scale, key_mask) do
+    q = Nx.backend_transfer(q, Nx.BinaryBackend)
+    new_k = Nx.backend_transfer(new_k, Nx.BinaryBackend)
+    new_v = Nx.backend_transfer(new_v, Nx.BinaryBackend)
+    k_cache = Nx.backend_transfer(k_cache, Nx.BinaryBackend)
+    v_cache = Nx.backend_transfer(v_cache, Nx.BinaryBackend)
+    key_mask = Nx.backend_transfer(key_mask, Nx.BinaryBackend)
+
+    {_batch, t_q, n_q, _head_dim} = Nx.shape(q)
+    {_batch, t_new, n_kv, _head_dim} = Nx.shape(new_k)
+    t_kv = offset + t_new
+
+    k_cache = Nx.put_slice(k_cache, [0, offset, 0, 0], new_k)
+    v_cache = Nx.put_slice(v_cache, [0, offset, 0, 0], new_v)
+
+    k_valid = Nx.slice_along_axis(k_cache, 0, t_kv, axis: 1)
+    v_valid = Nx.slice_along_axis(v_cache, 0, t_kv, axis: 1)
+
+    q_heads = Nx.transpose(q, axes: [0, 2, 1, 3])
+    k_heads = k_valid |> Nx.transpose(axes: [0, 2, 1, 3]) |> repeat_kv_heads(div(n_q, n_kv))
+    v_heads = v_valid |> Nx.transpose(axes: [0, 2, 1, 3]) |> repeat_kv_heads(div(n_q, n_kv))
+
+    scores =
+      q_heads
+      |> Nx.new_axis(3)
+      |> Nx.multiply(Nx.new_axis(k_heads, 2))
+      |> Nx.sum(axes: [4])
+      |> Nx.multiply(scale)
+
+    query_positions =
+      Nx.iota({t_q}, type: :s32, backend: Nx.BinaryBackend)
+      |> Nx.add(offset)
+      |> Nx.reshape({1, 1, t_q, 1})
+
+    key_positions =
+      Nx.iota({t_kv}, type: :s32, backend: Nx.BinaryBackend)
+      |> Nx.reshape({1, 1, 1, t_kv})
+
+    causal_mask = Nx.less_equal(key_positions, query_positions)
+
+    valid_mask =
+      key_mask
+      |> Nx.equal(1)
+      |> Nx.reshape({elem(Nx.shape(key_mask), 0), 1, 1, t_kv})
+
+    mask =
+      causal_mask
+      |> Nx.logical_and(valid_mask)
+      |> Nx.broadcast(Nx.shape(scores))
+
+    scores = Nx.select(mask, scores, Nx.broadcast(-1.0e9, Nx.shape(scores)))
+
+    probs =
+      scores
+      |> Nx.subtract(Nx.reduce_max(scores, axes: [3], keep_axes: true))
+      |> Nx.exp()
+
+    probs = Nx.divide(probs, Nx.sum(probs, axes: [3], keep_axes: true))
+
+    probs
+    |> Nx.new_axis(4)
+    |> Nx.multiply(Nx.new_axis(v_heads, 2))
+    |> Nx.sum(axes: [3])
+    |> Nx.transpose(axes: [0, 2, 1, 3])
+  end
+
+  defp repeat_kv_heads(kv, 1), do: kv
+
+  defp repeat_kv_heads(kv, groups) do
+    {batch, n_kv, t_kv, head_dim} = Nx.shape(kv)
+
+    kv
+    |> Nx.new_axis(2)
+    |> Nx.broadcast({batch, n_kv, groups, t_kv, head_dim})
+    |> Nx.reshape({batch, n_kv * groups, t_kv, head_dim})
   end
 end

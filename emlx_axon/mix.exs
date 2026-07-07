@@ -1,7 +1,7 @@
 defmodule EMLXAxon.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.3.0"
   @source_url "https://github.com/elixir-nx/emlx"
 
   def project do
@@ -14,21 +14,38 @@ defmodule EMLXAxon.MixProject do
       docs: docs(),
       aliases: aliases(),
       description: "Axon model rewrites to swap supported nodes for EMLX.Fast Metal shaders",
-      package: package()
+      package: package(),
+      # elixir_make — builds the standalone qwen3 compute plugin
+      # (c_src/qwen3_plugin.cpp), `dlopen`'d at runtime by emlx's
+      # `EMLX.NIF.load_plugin/2` (see lib/emlx_axon/application.ex). A
+      # function ref so `Application.app_dir(:emlx, ...)` (needs the
+      # :emlx dep already compiled) isn't called while this project/0
+      # map is being built — mirrors emlx's own `Fine.include_dir()`
+      # deferral in its mix.exs.
+      make_env: fn ->
+        emlx_priv_dir = Application.app_dir(:emlx, "priv")
+
+        %{
+          "MLX_INCLUDE_DIR" => Path.join(emlx_priv_dir, "mlx/include"),
+          "MLX_LIB_DIR" => Path.join(emlx_priv_dir, "mlx/lib"),
+          "QWEN3_ABI_INCLUDE_DIR" => Path.join(Mix.Project.deps_paths()[:emlx], "c_src/emlx_fast")
+        }
+      end,
+      compilers: [:elixir_make] ++ Mix.compilers()
     ]
   end
 
   def application do
-    [extra_applications: [:logger]]
+    [extra_applications: [:logger], mod: {EMLXAxon.Application, []}]
   end
 
   defp deps do
     [
+      {:elixir_make, "~> 0.6"},
       {:emlx, path: "../emlx"},
+      {:nx, github: "elixir-nx/nx", branch: "main", sparse: "nx", override: true},
       {:axon, "~> 0.7"},
-      # Inherit emlx's Nx git pin to avoid constraint conflicts.
-      {:nx, github: "elixir-nx/nx", sparse: "nx", override: true},
-      {:bumblebee, github: "elixir-nx/bumblebee", override: true, only: [:dev, :test]},
+      {:bumblebee, "~> 0.7"},
       {:ex_doc, "~> 0.34", only: :docs}
     ]
   end
